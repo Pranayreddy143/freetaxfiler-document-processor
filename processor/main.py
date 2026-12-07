@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 app = FastAPI(title="FreeTaxFiler Document Preparation API", version="1.0.0")
 API_KEY = os.getenv("DOCUMENT_PROCESSOR_API_KEY", "")
 MAX_FILE_BYTES = int(os.getenv("MAX_FILE_BYTES", str(50 * 1024 * 1024)))
-MAX_PAGES = int(os.getenv("MAX_PAGES", "150"))
+MAX_PAGES_TO_RENDER = max(1, int(os.getenv("MAX_PAGES_TO_RENDER", "15")))
 RENDER_DPI = int(os.getenv("RENDER_DPI", "180"))
 OCR_LANG = os.getenv("OCR_LANG", "eng")
 
@@ -103,10 +103,10 @@ def process_document(payload: ProcessRequest, x_api_key: Optional[str] = Header(
                 raise HTTPException(status_code=422, detail="Password-protected PDF cannot be processed without its password")
             if doc.page_count == 0:
                 raise HTTPException(status_code=422, detail="PDF contains no pages")
-            if doc.page_count > MAX_PAGES:
-                raise HTTPException(status_code=413, detail=f"PDF has {doc.page_count} pages; limit is {MAX_PAGES}")
+            total_pdf_pages = doc.page_count
+            pages_to_process = min(total_pdf_pages, MAX_PAGES_TO_RENDER)
 
-            # Regenerate appearances for AcroForm widgets before rendering.
+            # Regenerate appearances only on pages that will actually be rendered.
             widget_count = 0
             xfa_detected = False
             try:
@@ -116,7 +116,8 @@ def process_document(payload: ProcessRequest, x_api_key: Optional[str] = Header(
             except Exception:
                 pass
 
-            for page in doc:
+            for page_index in range(pages_to_process):
+                page = doc.load_page(page_index)
                 try:
                     widgets = list(page.widgets() or [])
                     for widget in widgets:
@@ -141,7 +142,8 @@ def process_document(payload: ProcessRequest, x_api_key: Optional[str] = Header(
 
             zoom = RENDER_DPI / 72.0
             matrix = fitz.Matrix(zoom, zoom)
-            for index, page in enumerate(doc):
+            for index in range(pages_to_process):
+                page = doc.load_page(index)
                 pix = page.get_pixmap(matrix=matrix, alpha=False, annots=True)
                 img = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
                 native_text = page.get_text("text") or ""
@@ -170,6 +172,9 @@ def process_document(payload: ProcessRequest, x_api_key: Optional[str] = Header(
         "source_file_name": filename,
         "source_type": source_type,
         "page_count": len(pages),
+        "total_source_pages": total_pdf_pages if is_pdf else 1,
+        "pages_truncated": (total_pdf_pages > len(pages)) if is_pdf else False,
+        "page_limit_applied": MAX_PAGES_TO_RENDER if is_pdf else 1,
         "form_fields_detected": form_fields_detected,
         "warnings": warnings,
         "pages": pages
